@@ -44,6 +44,16 @@ import ghidra.program.model.data.DataType;
 import ghidra.program.model.data.DataTypeManager;
 import ghidra.program.model.data.PointerDataType;
 import ghidra.program.model.data.Undefined1DataType;
+import ghidra.program.model.data.Structure;
+import ghidra.program.model.data.StructureDataType;
+import ghidra.program.model.data.Union;
+import ghidra.program.model.data.Enum;
+import ghidra.program.model.data.TypeDef;
+import ghidra.program.model.data.Array;
+import ghidra.program.model.data.CategoryPath;
+import ghidra.program.model.data.DataTypeConflictHandler;
+import ghidra.program.model.data.DataUtilities;
+import ghidra.program.model.data.DataUtilities.ClearDataMode;
 import ghidra.program.model.listing.Variable;
 import ghidra.app.decompiler.component.DecompilerUtils;
 import ghidra.app.decompiler.ClangToken;
@@ -425,6 +435,141 @@ public class GhidraMCPPlugin extends Plugin {
 
         server.createContext("/get_entry_points", exchange -> {
             sendResponse(exchange, getEntryPoints());
+        });
+
+        // ---------------------------------------------------------------
+        // Sentinel-terminated table tools
+        // ---------------------------------------------------------------
+
+        // Read bytes from an address until a specific terminator byte is
+        // found (or a hard safety cap is reached).  Returns the full byte
+        // blob including the terminator, plus metadata on one header line.
+        //
+        // GET /read_until_byte?address=UNIPAK_ROM2::618f&terminator=00&max=4096
+        server.createContext("/read_until_byte", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String address    = qparams.get("address");
+            String termHex    = qparams.get("terminator");
+            int    max        = parseIntOrDefault(qparams.get("max"), 4096);
+            sendResponse(exchange, readUntilByte(address, termHex, max));
+        });
+
+        // Read a sentinel-terminated array of fixed-size structs.
+        // Each struct is stride bytes wide; the array ends when the first
+        // byte of an entry equals the sentinel value.  Each row is returned
+        // as: offset_hex  address  raw_hex_fields  [label at field[1:3] if stride==4]
+        //
+        // GET /read_struct_array?address=UNIPAK_ROM2::618f&stride=4&sentinel=00&max=512
+        server.createContext("/read_struct_array", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String address   = qparams.get("address");
+            int    stride    = parseIntOrDefault(qparams.get("stride"),   4);
+            String sentHex   = qparams.get("sentinel");
+            int    max       = parseIntOrDefault(qparams.get("max"),    512);
+            sendResponse(exchange, readStructArray(address, stride, sentHex, max));
+        });
+
+        // List all functions whose entry points fall within [start, end].
+        // GET /list_methods_in_range?start=UNIPAK_ROM2::6000&end=UNIPAK_ROM2::7fff
+        server.createContext("/list_methods_in_range", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String start  = qparams.get("start");
+            String end    = qparams.get("end");
+            int    offset = parseIntOrDefault(qparams.get("offset"), 0);
+            int    limit  = parseIntOrDefault(qparams.get("limit"),  200);
+            sendResponse(exchange, listMethodsInRange(start, end, offset, limit));
+        });
+
+        // Orientation / context snapshot at an address.
+        // Returns memory block, nearby labels, enclosing function, and
+        // surrounding defined data — all in one call.
+        // GET /get_context_at?address=UNIPAK_ROM2::618f&radius=256
+        server.createContext("/get_context_at", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String address = qparams.get("address");
+            int    radius  = parseIntOrDefault(qparams.get("radius"), 256);
+            sendResponse(exchange, getContextAt(address, radius));
+        });
+
+        // ---------------------------------------------------------------
+        // Data type introspection and creation tools
+        // ---------------------------------------------------------------
+
+        // List all data types in the program's type manager, with optional
+        // name filter and pagination.
+        // GET /list_data_types?filter=ENTRY&offset=0&limit=100
+        server.createContext("/list_data_types", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String filter = qparams.get("filter");
+            int offset    = parseIntOrDefault(qparams.get("offset"), 0);
+            int limit     = parseIntOrDefault(qparams.get("limit"),  100);
+            sendResponse(exchange, listDataTypes(filter, offset, limit));
+        });
+
+        // Describe a named data type fully — fields/members for structs/unions/enums,
+        // underlying type for typedefs, element type and count for arrays.
+        // GET /get_data_type?name=UNIPAK_FAMILY_ENTRY
+        server.createContext("/get_data_type", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String name = qparams.get("name");
+            sendResponse(exchange, getDataType(name));
+        });
+
+        // Create a new struct data type and register it in the type manager.
+        // POST body: name=UNIPAK_FAMILY_ENTRY&fields=family_id:uchar:1,entry_addr:ushort:2,flags:uchar:1
+        // fields format: comma-separated  fieldname:typename:size_bytes
+        // size_bytes is only used for Undefined padding; named types use their own size.
+        server.createContext("/create_struct", exchange -> {
+            Map<String, String> params = parsePostParams(exchange);
+            String name        = params.get("name");
+            String fieldsSpec  = params.get("fields");
+            String category    = params.get("category"); // optional, default "/"
+            sendResponse(exchange, createStruct(name, fieldsSpec, category));
+        });
+
+        // Apply (stamp) a named data type onto an address in the listing.
+        // This makes Ghidra render raw bytes as a structured type.
+        // POST body: address=UNIPAK_ROM2::618f&type_name=UNIPAK_FAMILY_ENTRY
+        server.createContext("/apply_data_type_at", exchange -> {
+            Map<String, String> params = parsePostParams(exchange);
+            String address  = params.get("address");
+            String typeName = params.get("type_name");
+            sendResponse(exchange, applyDataTypeAt(address, typeName));
+        });
+
+        // ---------------------------------------------------------------
+        // Bulk annotation and instruction-level tools
+        // ---------------------------------------------------------------
+
+        // Write EOL comments at multiple addresses in a single call.
+        // POST body: JSON array  [{"address":"...","comment":"..."},...]
+        // Returns a summary line per entry: OK or FAIL.
+        server.createContext("/set_comments_bulk", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            sendResponse(exchange, setCommentsBulk(body));
+        });
+
+        // Find every occurrence of a given mnemonic (case-insensitive) within
+        // an optional address range.  For each hit returns the address, the
+        // full instruction text, the raw byte immediately following the
+        // instruction (useful for SWI operand bytes), and any existing EOL comment.
+        // GET /find_instruction?mnemonic=SWI&start=UNIPAK_ROM2::6000&end=UNIPAK_ROM2::7fff
+        server.createContext("/find_instruction", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String mnemonic = qparams.get("mnemonic");
+            String start    = qparams.get("start");
+            String end      = qparams.get("end");
+            int    limit    = parseIntOrDefault(qparams.get("limit"), 500);
+            sendResponse(exchange, findInstruction(mnemonic, start, end, limit));
+        });
+
+        // Read a single instruction at an address: mnemonic, operands, byte
+        // length, fall-through address, branch target (if any), and raw bytes.
+        // GET /get_instruction_at?address=UNIPAK_ROM2::618f
+        server.createContext("/get_instruction_at", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String address = qparams.get("address");
+            sendResponse(exchange, getInstructionAt(address));
         });
 
         server.setExecutor(null);
@@ -1998,6 +2143,1032 @@ public class GhidraMCPPlugin extends Plugin {
         return String.join("\n", lines);
     }
 
+
+    // ----------------------------------------------------------------------------------
+    // Sentinel-terminated table tools
+    // ----------------------------------------------------------------------------------
+
+    /**
+     * Read bytes from a start address, advancing one byte at a time, until
+     * the specified terminator byte is encountered OR the safety cap {@code max}
+     * is reached.  The terminator byte itself is included in the returned data.
+     *
+     * Response (plain text):
+     *   address=UNIPAK_ROM2::618f  label=FAMILY_PIN_TABLE  length=213  terminated=true  terminator_at=UNIPAK_ROM2::633b
+     *   01 75 7C 00 05 75 CA 00 ... 00
+     *
+     * Query params:
+     *   address    – start address (required)
+     *   terminator – one-byte hex value to stop at, default "00"
+     *   max        – safety cap in bytes, 1–65536, default 4096
+     */
+    private String readUntilByte(String addressStr, String terminatorHex, int max) {
+        if (addressStr == null || addressStr.isEmpty()) return "Address is required";
+
+        // Parse terminator
+        int termValue = 0x00;
+        if (terminatorHex != null && !terminatorHex.isEmpty()) {
+            try {
+                termValue = Integer.parseInt(terminatorHex.replaceAll("\\s+", ""), 16) & 0xFF;
+            } catch (NumberFormatException e) {
+                return "Invalid terminator hex value: " + terminatorHex;
+            }
+        }
+
+        if (max < 1)     max = 1;
+        if (max > 65536) max = 65536;
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        try {
+            Address startAddr = program.getAddressFactory().getAddress(addressStr);
+            if (startAddr == null) return "Invalid address: " + addressStr;
+
+            Memory memory = program.getMemory();
+
+            // Read one byte at a time until terminator or cap
+            List<Byte> collected = new ArrayList<>();
+            Address    current   = startAddr;
+            boolean    terminated = false;
+            Address    termAddr   = null;
+
+            for (int i = 0; i < max; i++) {
+                byte b;
+                try {
+                    b = memory.getByte(current);
+                } catch (MemoryAccessException e) {
+                    break; // ran off initialized memory
+                }
+                collected.add(b);
+                if ((b & 0xFF) == termValue) {
+                    terminated = true;
+                    termAddr   = current;
+                    break;
+                }
+                try { current = current.add(1); }
+                catch (Exception e) { break; }
+            }
+
+            // Primary label at start
+            String label = "";
+            Symbol sym = program.getSymbolTable().getPrimarySymbol(startAddr);
+            if (sym != null) label = sym.getName();
+
+            // Build hex string
+            StringBuilder hex = new StringBuilder();
+            for (int i = 0; i < collected.size(); i++) {
+                if (i > 0) hex.append(' ');
+                hex.append(String.format("%02X", collected.get(i) & 0xFF));
+            }
+
+            String termAddrStr = (termAddr != null) ? termAddr.toString() : "(not found)";
+
+            return String.format(
+                    "address=%s  label=%s  length=%d  terminated=%b  terminator_at=%s\n%s",
+                    addressStr, label, collected.size(), terminated, termAddrStr, hex.toString());
+
+        } catch (Exception e) {
+            return "Error in read_until_byte: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Read a sentinel-terminated array of fixed-size structs from memory.
+     * The array ends when the first byte of the next entry equals the sentinel.
+     *
+     * For each entry, the response contains one row:
+     *   index  entry_address  raw_hex_bytes  [addr_label if bytes 1-2 resolve to a known symbol]
+     *
+     * Followed by a summary line:
+     *   total=N  start=...  end=...  (one past last entry)
+     *
+     * Query params:
+     *   address   – start address of the first entry (required)
+     *   stride    – struct size in bytes, 1–64, default 4
+     *   sentinel  – one-byte hex value that marks end-of-table, default "00"
+     *   max       – maximum number of entries to return, 1–4096, default 512
+     *
+     * Label resolution (when stride == 4):
+     *   Bytes [1..2] are treated as a big-endian 16-bit pointer; if a symbol
+     *   exists at that address it is appended as [LABEL] for quick navigation.
+     *   This matches the UNIPAK_FAMILY_ENTRY layout exactly.
+     */
+    private String readStructArray(String addressStr, int stride, String sentinelHex, int max) {
+        if (addressStr == null || addressStr.isEmpty()) return "Address is required";
+
+        // Parse sentinel
+        int sentValue = 0x00;
+        if (sentinelHex != null && !sentinelHex.isEmpty()) {
+            try {
+                sentValue = Integer.parseInt(sentinelHex.replaceAll("\\s+", ""), 16) & 0xFF;
+            } catch (NumberFormatException e) {
+                return "Invalid sentinel hex value: " + sentinelHex;
+            }
+        }
+
+        if (stride < 1)  stride = 1;
+        if (stride > 64) stride = 64;
+        if (max < 1)     max    = 1;
+        if (max > 4096)  max    = 4096;
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        try {
+            Address baseAddr = program.getAddressFactory().getAddress(addressStr);
+            if (baseAddr == null) return "Invalid address: " + addressStr;
+
+            Memory     memory   = program.getMemory();
+            SymbolTable symTbl  = program.getSymbolTable();
+            byte[]     rowBuf   = new byte[stride];
+            StringBuilder sb    = new StringBuilder();
+
+            // Header
+            String startLabel = "";
+            Symbol startSym = symTbl.getPrimarySymbol(baseAddr);
+            if (startSym != null) startLabel = startSym.getName();
+            sb.append(String.format("# Struct array at %s (%s)  stride=%d  sentinel=$%02X%n",
+                    addressStr, startLabel, stride, sentValue));
+            sb.append(String.format("%-6s  %-28s  %-s%n", "INDEX", "ADDRESS", "BYTES  [LABEL]"));
+
+            Address current = baseAddr;
+            int     count   = 0;
+
+            while (count < max) {
+                // Peek first byte to check sentinel
+                byte firstByte;
+                try {
+                    firstByte = memory.getByte(current);
+                } catch (MemoryAccessException e) {
+                    sb.append(String.format("# Ran off initialized memory after %d entries at %s%n",
+                            count, current));
+                    break;
+                }
+
+                if ((firstByte & 0xFF) == sentValue) {
+                    // Terminator found – record its address
+                    sb.append(String.format("# Terminator $%02X at %s%n", sentValue, current));
+                    break;
+                }
+
+                // Read full stride
+                int bytesRead;
+                try {
+                    bytesRead = memory.getBytes(current, rowBuf);
+                } catch (MemoryAccessException e) {
+                    sb.append(String.format("# Memory read failed at %s: %s%n",
+                            current, e.getMessage()));
+                    break;
+                }
+
+                // Build hex display
+                StringBuilder hexPart = new StringBuilder();
+                for (int i = 0; i < bytesRead; i++) {
+                    if (i > 0) hexPart.append(' ');
+                    hexPart.append(String.format("%02X", rowBuf[i] & 0xFF));
+                }
+
+                // Optional label resolution:
+                // For stride==4 treat bytes[1..2] as a big-endian pointer (UNIPAK_FAMILY_ENTRY layout).
+                // For any stride >= 3 we attempt bytes[1..2] as a pointer.
+                String labelInfo = "";
+                if (stride >= 3 && bytesRead >= 3) {
+                    int ptrVal = ((rowBuf[1] & 0xFF) << 8) | (rowBuf[2] & 0xFF);
+                    // Try same address space first, then default space
+                    for (AddressSpace space : new AddressSpace[]{
+                            current.getAddressSpace(),
+                            program.getAddressFactory().getDefaultAddressSpace()}) {
+                        try {
+                            Address ptrAddr = space.getAddress(ptrVal);
+                            Symbol  ptrSym  = symTbl.getPrimarySymbol(ptrAddr);
+                            if (ptrSym != null) {
+                                labelInfo = "  [" + ptrSym.getName() + "]";
+                                break;
+                            }
+                        } catch (Exception ignored) { }
+                    }
+                }
+
+                sb.append(String.format("[%04d]  %-28s  %s%s%n",
+                        count, current.toString(), hexPart.toString(), labelInfo));
+
+                count++;
+                try { current = current.add(stride); }
+                catch (Exception e) { break; }
+            }
+
+            sb.append(String.format("# total=%d  start=%s  next=%s",
+                    count, addressStr, current));
+
+            return sb.toString();
+
+        } catch (Exception e) {
+            return "Error in read_struct_array: " + e.getMessage();
+        }
+    }
+
+    /**
+     * List all functions whose entry points fall within [startStr, endStr] (inclusive).
+     * Returns one function per line:
+     *   address  name  signature
+     */
+    private String listMethodsInRange(String startStr, String endStr, int offset, int limit) {
+        if (startStr == null || startStr.isEmpty()) return "Start address is required";
+        if (endStr   == null || endStr.isEmpty())   return "End address is required";
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        try {
+            Address startAddr = program.getAddressFactory().getAddress(startStr);
+            Address endAddr   = program.getAddressFactory().getAddress(endStr);
+            if (startAddr == null) return "Invalid start address: " + startStr;
+            if (endAddr   == null) return "Invalid end address: "   + endStr;
+
+            List<String> lines = new ArrayList<>();
+            for (Function func : program.getFunctionManager().getFunctions(startAddr, true)) {
+                Address entry = func.getEntryPoint();
+                if (entry.compareTo(endAddr) > 0) break;
+                lines.add(String.format("%s\t%s\t%s",
+                        entry,
+                        escapeNonAscii(func.getName()),
+                        escapeNonAscii(func.getSignature().toString())));
+            }
+
+            if (lines.isEmpty()) return "No functions found in range";
+            return paginateList(lines, offset, limit);
+
+        } catch (Exception e) {
+            return "Error listing methods in range: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Orientation snapshot at an address.  Returns everything needed to
+     * understand where you are before touching any bytes:
+     *
+     *   [address]
+     *   address=UNIPAK_ROM2::618f
+     *   label=FAMILY_PIN_TABLE
+     *   space=UNIPAK_ROM2
+     *
+     *   [memory_block]
+     *   name=UNIPAK_ROM2
+     *   start=UNIPAK_ROM2::6000
+     *   end=UNIPAK_ROM2::7fff
+     *   size=8192
+     *   permissions=r-x
+     *
+     *   [enclosing_function]
+     *   none  (or: name / entry / signature)
+     *
+     *   [prev_label]   — nearest label strictly before the address
+     *   [next_label]   — nearest label strictly after the address
+     *
+     *   [labels_in_radius]
+     *   UNIPAK_ROM2::618f  FAMILY_PIN_TABLE
+     *   UNIPAK_ROM2::6364  FAMILY_DEFINITION_TABLE
+     *   ...
+     *
+     *   [prev_data]    — defined data item immediately before the address
+     *   [next_data]    — defined data item immediately at or after the address
+     *
+     *   [nearby_functions]
+     *   UNIPAK_ROM2::6000  some_func  void some_func()
+     *   ...
+     *
+     * Query params:
+     *   address – target address (required)
+     *   radius  – how many bytes before/after to scan for labels, data, and
+     *             functions.  1–65536, default 256.
+     */
+    private String getContextAt(String addressStr, int radius) {
+        if (addressStr == null || addressStr.isEmpty()) return "Address is required";
+        if (radius < 1)     radius = 1;
+        if (radius > 65536) radius = 65536;
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        try {
+            Address addr = program.getAddressFactory().getAddress(addressStr);
+            if (addr == null) return "Invalid address: " + addressStr;
+
+            StringBuilder sb = new StringBuilder();
+
+            // ── [address] ──────────────────────────────────────────────────
+            sb.append("[address]\n");
+            sb.append("address=").append(addr).append('\n');
+            Symbol primary = program.getSymbolTable().getPrimarySymbol(addr);
+            sb.append("label=").append(primary != null ? primary.getName() : "(none)").append('\n');
+            sb.append("space=").append(addr.getAddressSpace().getName()).append('\n');
+            sb.append('\n');
+
+            // ── [memory_block] ─────────────────────────────────────────────
+            sb.append("[memory_block]\n");
+            MemoryBlock block = program.getMemory().getBlock(addr);
+            if (block == null) {
+                sb.append("none\n");
+            } else {
+                sb.append("name=").append(block.getName()).append('\n');
+                sb.append("start=").append(block.getStart()).append('\n');
+                sb.append("end=").append(block.getEnd()).append('\n');
+                sb.append("size=").append(block.getSize()).append('\n');
+                sb.append("permissions=")
+                        .append(block.isRead()    ? "r" : "-")
+                        .append(block.isWrite()   ? "w" : "-")
+                        .append(block.isExecute() ? "x" : "-")
+                        .append('\n');
+            }
+            sb.append('\n');
+
+            // ── [enclosing_function] ────────────────────────────────────────
+            sb.append("[enclosing_function]\n");
+            Function enclosing = program.getFunctionManager().getFunctionContaining(addr);
+            if (enclosing == null) {
+                sb.append("none\n");
+            } else {
+                sb.append("name=").append(escapeNonAscii(enclosing.getName())).append('\n');
+                sb.append("entry=").append(enclosing.getEntryPoint()).append('\n');
+                sb.append("signature=").append(escapeNonAscii(enclosing.getSignature().toString())).append('\n');
+            }
+            sb.append('\n');
+
+            // ── [labels_in_radius] — sorted, with prev/next identified ─────
+            Address scanStart = null;
+            Address scanEnd   = null;
+            try { scanStart = addr.subtract(radius); } catch (Exception e) {
+                scanStart = (block != null) ? block.getStart() : addr;
+            }
+            try { scanEnd = addr.add(radius); } catch (Exception e) {
+                scanEnd = (block != null) ? block.getEnd() : addr;
+            }
+
+            SymbolTable symTable = program.getSymbolTable();
+            List<String> labelLines = new ArrayList<>();
+            String prevLabelLine = null;
+            String nextLabelLine = null;
+
+            SymbolIterator symIter = symTable.getSymbolIterator(scanStart, true);
+            while (symIter.hasNext()) {
+                Symbol sym = symIter.next();
+                if (sym.getAddress().compareTo(scanEnd) > 0) break;
+                String line = sym.getAddress() + "\t" + escapeNonAscii(sym.getName());
+                labelLines.add(line);
+                // Track the immediately preceding and following labels
+                if (sym.getAddress().compareTo(addr) < 0) prevLabelLine = line;
+                else if (sym.getAddress().compareTo(addr) > 0 && nextLabelLine == null) nextLabelLine = line;
+            }
+
+            sb.append("[prev_label]\n");
+            sb.append(prevLabelLine != null ? prevLabelLine : "none").append('\n');
+            sb.append('\n');
+
+            sb.append("[next_label]\n");
+            sb.append(nextLabelLine != null ? nextLabelLine : "none").append('\n');
+            sb.append('\n');
+
+            sb.append("[labels_in_radius]\n");
+            if (labelLines.isEmpty()) sb.append("none\n");
+            else for (String l : labelLines) sb.append(l).append('\n');
+            sb.append('\n');
+
+            // ── [prev_data] / [next_data] ───────────────────────────────────
+            Listing listing = program.getListing();
+
+            sb.append("[prev_data]\n");
+            Data prevData = listing.getDefinedDataBefore(addr);
+            if (prevData == null || (block != null && !block.contains(prevData.getAddress()))) {
+                sb.append("none\n");
+            } else {
+                String lbl = prevData.getLabel() != null ? prevData.getLabel() : "(unnamed)";
+                sb.append(String.format("%s\t%s\t%s\t%s\n",
+                        prevData.getAddress(),
+                        escapeNonAscii(lbl),
+                        prevData.getDataType().getName(),
+                        escapeNonAscii(prevData.getDefaultValueRepresentation())));
+            }
+            sb.append('\n');
+
+            sb.append("[next_data]\n");
+            Data nextData = listing.getDefinedDataAfter(addr);
+            if (nextData == null || (block != null && !block.contains(nextData.getAddress()))) {
+                sb.append("none\n");
+            } else {
+                String lbl = nextData.getLabel() != null ? nextData.getLabel() : "(unnamed)";
+                sb.append(String.format("%s\t%s\t%s\t%s\n",
+                        nextData.getAddress(),
+                        escapeNonAscii(lbl),
+                        nextData.getDataType().getName(),
+                        escapeNonAscii(nextData.getDefaultValueRepresentation())));
+            }
+            sb.append('\n');
+
+            // ── [nearby_functions] ──────────────────────────────────────────
+            sb.append("[nearby_functions]\n");
+            List<String> funcLines = new ArrayList<>();
+            for (Function f : program.getFunctionManager().getFunctions(scanStart, true)) {
+                if (f.getEntryPoint().compareTo(scanEnd) > 0) break;
+                funcLines.add(String.format("%s\t%s\t%s",
+                        f.getEntryPoint(),
+                        escapeNonAscii(f.getName()),
+                        escapeNonAscii(f.getSignature().toString())));
+            }
+            if (funcLines.isEmpty()) sb.append("none\n");
+            else for (String l : funcLines) sb.append(l).append('\n');
+
+            return sb.toString().trim();
+
+        } catch (Exception e) {
+            return "Error in get_context_at: " + e.getMessage();
+        }
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Data type introspection and creation
+    // ----------------------------------------------------------------------------------
+
+    /**
+     * List all data types registered in the program's DataTypeManager.
+     * Optional filter is a case-insensitive substring match on the type name.
+     *
+     * Response: one type per line:
+     *   path=<category path>/<name>  kind=<struct|union|enum|typedef|array|pointer|builtin>  size=<bytes>
+     */
+    private String listDataTypes(String filter, int offset, int limit) {
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        DataTypeManager dtm = program.getDataTypeManager();
+        List<String> lines = new ArrayList<>();
+
+        Iterator<DataType> it = dtm.getAllDataTypes();
+        while (it.hasNext()) {
+            DataType dt = it.next();
+            if (filter != null && !filter.isEmpty() &&
+                    !dt.getName().toLowerCase().contains(filter.toLowerCase())) continue;
+
+            String kind;
+            if      (dt instanceof Structure)  kind = "struct";
+            else if (dt instanceof Union)       kind = "union";
+            else if (dt instanceof Enum)        kind = "enum";
+            else if (dt instanceof TypeDef)     kind = "typedef";
+            else if (dt instanceof Array)       kind = "array";
+            else if (dt instanceof PointerDataType) kind = "pointer";
+            else                                kind = "builtin";
+
+            int size = -1;
+            try { size = dt.getLength(); } catch (Exception ignored) {}
+
+            lines.add(String.format("path=%s  kind=%s  size=%d",
+                    dt.getPathName(), kind, size));
+        }
+
+        Collections.sort(lines);
+        if (lines.isEmpty()) return filter != null
+                ? "No data types matching '" + filter + "'"
+                : "No data types found";
+        return paginateList(lines, offset, limit);
+    }
+
+    /**
+     * Fully describe a named data type.
+     *
+     * For struct/union: lists every field with offset, name, type, size.
+     * For enum:         lists every member with name and value.
+     * For typedef:      shows the underlying base type.
+     * For array:        shows element type and count.
+     * For pointer:      shows the pointed-to type.
+     *
+     * Response example for a struct:
+     *   name=UNIPAK_FAMILY_ENTRY
+     *   path=/UNIPAK_FAMILY_ENTRY
+     *   kind=struct
+     *   size=4
+     *   [fields]
+     *   offset=0  name=family_id  type=uchar  size=1
+     *   offset=1  name=entry_addr  type=ushort  size=2
+     *   offset=3  name=flags  type=uchar  size=1
+     */
+    private String getDataType(String typeName) {
+        if (typeName == null || typeName.isEmpty()) return "Type name is required";
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        DataTypeManager dtm = program.getDataTypeManager();
+
+        // Try exact path first, then search all categories
+        DataType dt = dtm.getDataType("/" + typeName);
+        if (dt == null) dt = findDataTypeByNameInAllCategories(dtm, typeName);
+        if (dt == null) return "Data type not found: " + typeName;
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("name=").append(dt.getName()).append('\n');
+        sb.append("path=").append(dt.getPathName()).append('\n');
+
+        if (dt instanceof Structure) {
+            Structure s = (Structure) dt;
+            sb.append("kind=struct\n");
+            sb.append("size=").append(s.getLength()).append('\n');
+            sb.append("[fields]\n");
+            for (ghidra.program.model.data.DataTypeComponent c : s.getDefinedComponents()) {
+                String fname = c.getFieldName() != null ? c.getFieldName() : "(padding)";
+                sb.append(String.format("offset=%-4d  name=%-24s  type=%-20s  size=%d\n",
+                        c.getOffset(),
+                        fname,
+                        c.getDataType().getName(),
+                        c.getLength()));
+            }
+
+        } else if (dt instanceof Union) {
+            Union u = (Union) dt;
+            sb.append("kind=union\n");
+            sb.append("size=").append(u.getLength()).append('\n');
+            sb.append("[members]\n");
+            for (ghidra.program.model.data.DataTypeComponent c : u.getDefinedComponents()) {
+                String fname = c.getFieldName() != null ? c.getFieldName() : "(unnamed)";
+                sb.append(String.format("name=%-24s  type=%-20s  size=%d\n",
+                        fname,
+                        c.getDataType().getName(),
+                        c.getLength()));
+            }
+
+        } else if (dt instanceof Enum) {
+            Enum e = (Enum) dt;
+            sb.append("kind=enum\n");
+            sb.append("size=").append(e.getLength()).append('\n');
+            sb.append("[members]\n");
+            for (String mname : e.getNames()) {
+                sb.append(String.format("name=%-32s  value=0x%X (%d)\n",
+                        mname, e.getValue(mname), e.getValue(mname)));
+            }
+
+        } else if (dt instanceof TypeDef) {
+            TypeDef td = (TypeDef) dt;
+            sb.append("kind=typedef\n");
+            sb.append("size=").append(td.getLength()).append('\n');
+            sb.append("base_type=").append(td.getBaseDataType().getPathName()).append('\n');
+
+        } else if (dt instanceof Array) {
+            Array a = (Array) dt;
+            sb.append("kind=array\n");
+            sb.append("size=").append(a.getLength()).append('\n');
+            sb.append("element_type=").append(a.getDataType().getPathName()).append('\n');
+            sb.append("element_count=").append(a.getNumElements()).append('\n');
+            sb.append("element_size=").append(a.getElementLength()).append('\n');
+
+        } else if (dt instanceof PointerDataType) {
+            sb.append("kind=pointer\n");
+            sb.append("size=").append(dt.getLength()).append('\n');
+            DataType pointed = ((PointerDataType) dt).getDataType();
+            sb.append("points_to=").append(pointed != null ? pointed.getPathName() : "void").append('\n');
+
+        } else {
+            sb.append("kind=builtin\n");
+            sb.append("size=").append(dt.getLength()).append('\n');
+            sb.append("description=").append(dt.getDescription()).append('\n');
+        }
+
+        return sb.toString().trim();
+    }
+
+    /**
+     * Create a new struct data type in the program's DataTypeManager.
+     *
+     * fieldsSpec is a comma-separated list of   fieldname:typename:size
+     * where size is only used when typename is not a known named type
+     * (i.e. for explicit Undefined padding).  For named types the size
+     * is taken from the type itself.
+     *
+     * Example:
+     *   name=UNIPAK_FAMILY_ENTRY
+     *   fields=family_id:uchar:1,entry_addr:ushort:2,flags:uchar:1
+     *   category=/   (optional, defaults to root)
+     *
+     * Response:
+     *   Created struct UNIPAK_FAMILY_ENTRY  size=4  path=/UNIPAK_FAMILY_ENTRY
+     *   field[0] offset=0  family_id  uchar  1
+     *   field[1] offset=1  entry_addr  ushort  2
+     *   field[2] offset=3  flags  uchar  1
+     */
+    private String createStruct(String name, String fieldsSpec, String category) {
+        if (name == null || name.isEmpty())       return "Struct name is required";
+        if (fieldsSpec == null || fieldsSpec.isEmpty()) return "fields spec is required";
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        final StringBuilder result = new StringBuilder();
+        final AtomicBoolean success = new AtomicBoolean(false);
+
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                int tx = program.startTransaction("Create struct " + name);
+                try {
+                    DataTypeManager dtm = program.getDataTypeManager();
+                    CategoryPath catPath = (category != null && !category.isEmpty())
+                            ? new CategoryPath(category) : CategoryPath.ROOT;
+
+                    StructureDataType struct = new StructureDataType(catPath, name, 0, dtm);
+
+                    String[] fieldDefs = fieldsSpec.split(",");
+                    int fieldIndex = 0;
+                    for (String fieldDef : fieldDefs) {
+                        fieldDef = fieldDef.trim();
+                        String[] parts = fieldDef.split(":");
+                        if (parts.length < 2) {
+                            result.append("Warning: skipping malformed field spec '").append(fieldDef).append("'\n");
+                            continue;
+                        }
+                        String fname    = parts[0].trim();
+                        String ftypeName = parts[1].trim();
+                        int    fsize    = parts.length >= 3 ? parseIntOrDefault(parts[2].trim(), 1) : 1;
+
+                        DataType ftype = resolveDataType(dtm, ftypeName);
+                        if (ftype == null) {
+                            result.append("Warning: unknown type '").append(ftypeName)
+                                    .append("' for field '").append(fname).append("', using undefined\n");
+                            ftype = new Undefined1DataType();
+                            fsize = 1;
+                        } else {
+                            // Use the type's own length unless it is variable-length
+                            int typeLen = ftype.getLength();
+                            if (typeLen > 0) fsize = typeLen;
+                        }
+
+                        int offset = struct.getLength(); // append at end
+                        struct.add(ftype, fsize, fname, null);
+                        result.append(String.format("field[%d] offset=%d  %s  %s  %d\n",
+                                fieldIndex, offset, fname, ftype.getName(), fsize));
+                        fieldIndex++;
+                    }
+
+                    // Register in the manager (replace on conflict)
+                    DataType resolved = dtm.addDataType(struct, DataTypeConflictHandler.REPLACE_HANDLER);
+                    result.insert(0, String.format("Created struct %s  size=%d  path=%s\n",
+                            resolved.getName(), resolved.getLength(), resolved.getPathName()));
+                    success.set(true);
+
+                } catch (Exception e) {
+                    result.append("Error creating struct: ").append(e.getMessage());
+                    Msg.error(this, "Error creating struct", e);
+                } finally {
+                    program.endTransaction(tx, success.get());
+                }
+            });
+        } catch (InterruptedException | InvocationTargetException e) {
+            return "Failed to create struct on Swing thread: " + e.getMessage();
+        }
+
+        return result.toString().trim();
+    }
+
+    /**
+     * Apply (stamp) a named data type at a specific address in the listing.
+     * This makes Ghidra render the raw bytes as a structured type — identical
+     * to right-clicking in the listing and choosing "Data → <type>".
+     *
+     * POST params:
+     *   address   – target address
+     *   type_name – name of an existing type in the DataTypeManager
+     *
+     * Response:
+     *   Applied UNIPAK_FAMILY_ENTRY (4 bytes) at UNIPAK_ROM2::618f
+     */
+    private String applyDataTypeAt(String addressStr, String typeName) {
+        if (addressStr == null || addressStr.isEmpty()) return "Address is required";
+        if (typeName   == null || typeName.isEmpty())   return "Type name is required";
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        final StringBuilder result = new StringBuilder();
+        final AtomicBoolean success = new AtomicBoolean(false);
+
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                int tx = program.startTransaction("Apply data type " + typeName + " at " + addressStr);
+                try {
+                    Address addr = program.getAddressFactory().getAddress(addressStr);
+                    if (addr == null) {
+                        result.append("Invalid address: ").append(addressStr);
+                        return;
+                    }
+
+                    DataTypeManager dtm = program.getDataTypeManager();
+                    DataType dt = dtm.getDataType("/" + typeName);
+                    if (dt == null) dt = findDataTypeByNameInAllCategories(dtm, typeName);
+                    if (dt == null) {
+                        result.append("Data type not found: ").append(typeName);
+                        return;
+                    }
+
+                    DataUtilities.createData(program, addr, dt, -1,
+                            ClearDataMode.CLEAR_ALL_CONFLICT_DATA);
+
+                    result.append(String.format("Applied %s (%d bytes) at %s",
+                            dt.getName(), dt.getLength(), addressStr));
+                    success.set(true);
+
+                } catch (Exception e) {
+                    result.append("Error applying data type: ").append(e.getMessage());
+                    Msg.error(this, "Error applying data type", e);
+                } finally {
+                    program.endTransaction(tx, success.get());
+                }
+            });
+        } catch (InterruptedException | InvocationTargetException e) {
+            return "Failed to apply data type on Swing thread: " + e.getMessage();
+        }
+
+        return result.toString().trim();
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Bulk annotation and instruction-level tools
+    // ----------------------------------------------------------------------------------
+
+    /**
+     * Write EOL comments at multiple addresses in a single transaction.
+     *
+     * Request body: a JSON array of objects, each with "address" and "comment":
+     *   [{"address":"UNIPAK_ROM2::618f","comment":"SWI $05 — read_byte"},
+     *    {"address":"UNIPAK_ROM2::6193","comment":"SWI $06 — write_byte"},
+     *    ...]
+     *
+     * Response: one result line per entry:
+     *   OK   UNIPAK_ROM2::618f
+     *   OK   UNIPAK_ROM2::6193
+     *   FAIL UNIPAK_ROM2::xxxx  <reason>
+     *   ---
+     *   total=N  ok=N  fail=N
+     */
+    private String setCommentsBulk(String jsonBody) {
+        if (jsonBody == null || jsonBody.trim().isEmpty()) return "Request body is required";
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        // Minimal hand-rolled JSON array parser — avoids adding a JSON library
+        // dependency.  Expects the exact format described above.
+        // Entries: [{"address":"...","comment":"..."}, ...]
+        List<String[]> entries = new ArrayList<>(); // [address, comment]
+        try {
+            String s = jsonBody.trim();
+            if (!s.startsWith("[")) return "Body must be a JSON array";
+            s = s.substring(1);
+            if (s.endsWith("]")) s = s.substring(0, s.length() - 1);
+
+            // Split on },{  — works as long as comments don't contain that sequence.
+            // For robustness we unescape \\n and \\t in comment values.
+            for (String chunk : s.split("\\},\\s*\\{")) {
+                chunk = chunk.replaceAll("^\\{|\\}$", "").trim();
+                String addr    = extractJsonString(chunk, "address");
+                String comment = extractJsonString(chunk, "comment");
+                if (addr != null && comment != null) {
+                    entries.add(new String[]{addr, comment});
+                }
+            }
+        } catch (Exception e) {
+            return "Failed to parse JSON body: " + e.getMessage();
+        }
+
+        if (entries.isEmpty()) return "No valid entries found in JSON body";
+
+        final int[]        counts  = {0, 0}; // [ok, fail]
+        final StringBuilder result = new StringBuilder();
+
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                int tx = program.startTransaction("Bulk set EOL comments");
+                try {
+                    Listing listing = program.getListing();
+                    for (String[] entry : entries) {
+                        String addrStr  = entry[0];
+                        String comment  = entry[1];
+                        // Unescape common JSON escape sequences
+                        comment = comment.replace("\\n", "\n")
+                                .replace("\\t", "\t")
+                                .replace("\\\"", "\"")
+                                .replace("\\\\", "\\");
+                        try {
+                            Address addr = program.getAddressFactory().getAddress(addrStr);
+                            if (addr == null) throw new Exception("Invalid address");
+                            listing.setComment(addr, CodeUnit.EOL_COMMENT, comment);
+                            result.append("OK   ").append(addrStr).append('\n');
+                            counts[0]++;
+                        } catch (Exception e) {
+                            result.append("FAIL ").append(addrStr)
+                                    .append("  ").append(e.getMessage()).append('\n');
+                            counts[1]++;
+                        }
+                    }
+                } finally {
+                    program.endTransaction(tx, true);
+                }
+            });
+        } catch (InterruptedException | InvocationTargetException e) {
+            return "Failed to execute bulk comment on Swing thread: " + e.getMessage();
+        }
+
+        result.append("---\ntotal=").append(entries.size())
+                .append("  ok=").append(counts[0])
+                .append("  fail=").append(counts[1]);
+        return result.toString().trim();
+    }
+
+    /**
+     * Minimal helper: extract a string value for a given key from a flat
+     * JSON object fragment (no nesting).  Returns null if not found.
+     * e.g. extractJsonString('"address":"foo","comment":"bar"', "address") → "foo"
+     */
+    private String extractJsonString(String chunk, String key) {
+        String search = "\"" + key + "\"";
+        int ki = chunk.indexOf(search);
+        if (ki < 0) return null;
+        int colon = chunk.indexOf(':', ki + search.length());
+        if (colon < 0) return null;
+        int q1 = chunk.indexOf('"', colon + 1);
+        if (q1 < 0) return null;
+        // Find closing quote, respecting backslash escapes
+        int q2 = q1 + 1;
+        while (q2 < chunk.length()) {
+            if (chunk.charAt(q2) == '\\') { q2 += 2; continue; }
+            if (chunk.charAt(q2) == '"')  break;
+            q2++;
+        }
+        if (q2 >= chunk.length()) return null;
+        return chunk.substring(q1 + 1, q2);
+    }
+
+    /**
+     * Find every instruction with a given mnemonic in an optional address range.
+     *
+     * For each match returns a tab-separated line:
+     *   address  instruction_text  next_byte_hex  existing_eol_comment
+     *
+     * next_byte_hex is the raw byte immediately following the instruction —
+     * for M6800 SWI this is the software interrupt number.
+     * "existing_eol_comment" is empty string if no comment is set.
+     *
+     * Query params:
+     *   mnemonic – instruction mnemonic to match, case-insensitive (required)
+     *   start    – optional start address
+     *   end      – optional end address
+     *   limit    – max results, default 500
+     */
+    private String findInstruction(String mnemonic, String startStr, String endStr, int limit) {
+        if (mnemonic == null || mnemonic.isEmpty()) return "mnemonic is required";
+        if (limit < 1)   limit = 1;
+        if (limit > 5000) limit = 5000;
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        try {
+            Address startAddr = null;
+            Address endAddr   = null;
+            if (startStr != null && !startStr.isEmpty())
+                startAddr = program.getAddressFactory().getAddress(startStr);
+            if (endStr   != null && !endStr.isEmpty())
+                endAddr   = program.getAddressFactory().getAddress(endStr);
+
+            Listing  listing = program.getListing();
+            Memory   memory  = program.getMemory();
+            String   mnUpper = mnemonic.trim().toUpperCase();
+
+            InstructionIterator it = (startAddr != null)
+                    ? listing.getInstructions(startAddr, true)
+                    : listing.getInstructions(true);
+
+            List<String> lines = new ArrayList<>();
+
+            while (it.hasNext() && lines.size() < limit) {
+                Instruction instr = it.next();
+                if (endAddr != null && instr.getAddress().compareTo(endAddr) > 0) break;
+
+                if (!instr.getMnemonicString().toUpperCase().equals(mnUpper)) continue;
+
+                // Raw byte immediately after this instruction
+                String nextByteHex = "--";
+                try {
+                    Address nextAddr = instr.getAddress().add(instr.getLength());
+                    nextByteHex = String.format("%02X", memory.getByte(nextAddr) & 0xFF);
+                } catch (Exception ignored) {}
+
+                // Existing EOL comment
+                String comment = listing.getComment(CodeUnit.EOL_COMMENT, instr.getAddress());
+                if (comment == null) comment = "";
+
+                lines.add(String.format("%s\t%-12s\t%s\t%s",
+                        instr.getAddress(),
+                        instr.toString(),
+                        nextByteHex,
+                        escapeNonAscii(comment)));
+            }
+
+            if (lines.isEmpty()) return "No " + mnemonic + " instructions found";
+            return String.join("\n", lines);
+
+        } catch (Exception e) {
+            return "Error finding instructions: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Read a single instruction at the given address and return full detail:
+     *
+     *   address=UNIPAK_ROM2::618f
+     *   mnemonic=SWI
+     *   operands=
+     *   length=1
+     *   raw_bytes=3F
+     *   next_byte=05
+     *   fall_through=UNIPAK_ROM2::6191
+     *   branch_target=(none)
+     *   flow_type=CALL_TERMINATOR
+     *   eol_comment=
+     *
+     * "next_byte" is the byte immediately after the instruction — the SWI
+     * operand on M6800.  "branch_target" is the resolved destination for
+     * branch/jump/call instructions, "(none)" otherwise.
+     */
+    private String getInstructionAt(String addressStr) {
+        if (addressStr == null || addressStr.isEmpty()) return "Address is required";
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        try {
+            Address addr = program.getAddressFactory().getAddress(addressStr);
+            if (addr == null) return "Invalid address: " + addressStr;
+
+            Listing listing = program.getListing();
+            Instruction instr = listing.getInstructionAt(addr);
+            if (instr == null) return "No instruction at address: " + addressStr;
+
+            // Raw bytes
+            int len = instr.getLength();
+            byte[] raw = new byte[len];
+            program.getMemory().getBytes(addr, raw);
+            StringBuilder rawHex = new StringBuilder();
+            for (int i = 0; i < len; i++) {
+                if (i > 0) rawHex.append(' ');
+                rawHex.append(String.format("%02X", raw[i] & 0xFF));
+            }
+
+            // Byte immediately following instruction
+            String nextByte = "--";
+            try {
+                nextByte = String.format("%02X",
+                        program.getMemory().getByte(addr.add(len)) & 0xFF);
+            } catch (Exception ignored) {}
+
+            // Fall-through address
+            Address fallThrough = instr.getFallThrough();
+
+            // Branch / call target — first flow destination that isn't fall-through
+            String branchTarget = "(none)";
+            for (Address flow : instr.getFlows()) {
+                if (fallThrough == null || !flow.equals(fallThrough)) {
+                    // Try to resolve a label
+                    Symbol sym = program.getSymbolTable().getPrimarySymbol(flow);
+                    branchTarget = (sym != null)
+                            ? flow.toString() + "  [" + sym.getName() + "]"
+                            : flow.toString();
+                    break;
+                }
+            }
+
+            // Operands as a single string
+            StringBuilder ops = new StringBuilder();
+            for (int i = 0; i < instr.getNumOperands(); i++) {
+                if (i > 0) ops.append(", ");
+                ops.append(instr.getDefaultOperandRepresentation(i));
+            }
+
+            String comment = listing.getComment(CodeUnit.EOL_COMMENT, addr);
+
+            return String.format(
+                    "address=%s\nmnemonic=%s\noperands=%s\nlength=%d\nraw_bytes=%s\n" +
+                            "next_byte=%s\nfall_through=%s\nbranch_target=%s\nflow_type=%s\neol_comment=%s",
+                    addr,
+                    instr.getMnemonicString(),
+                    ops.toString(),
+                    len,
+                    rawHex.toString(),
+                    nextByte,
+                    fallThrough != null ? fallThrough.toString() : "(none)",
+                    branchTarget,
+                    instr.getFlowType().toString(),
+                    comment != null ? escapeNonAscii(comment) : "");
+
+        } catch (Exception e) {
+            return "Error getting instruction: " + e.getMessage();
+        }
+    }
 
     private String listDefinedStrings(int offset, int limit, String filter) {
         Program program = getCurrentProgram();
