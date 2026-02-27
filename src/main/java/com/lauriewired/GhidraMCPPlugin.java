@@ -3,8 +3,12 @@ package com.lauriewired;
 import ghidra.framework.plugintool.Plugin;
 import ghidra.framework.plugintool.PluginTool;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressSet;
+import ghidra.program.model.address.AddressSpace;
 import ghidra.program.model.address.GlobalNamespace;
 import ghidra.program.model.listing.*;
+import ghidra.program.model.mem.Memory;
+import ghidra.program.model.mem.MemoryAccessException;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.symbol.*;
 import ghidra.program.model.symbol.ReferenceManager;
@@ -59,11 +63,11 @@ import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 @PluginInfo(
-    status = PluginStatus.RELEASED,
-    packageName = ghidra.app.DeveloperPluginPackage.NAME,
-    category = PluginCategoryNames.ANALYSIS,
-    shortDescription = "HTTP server plugin",
-    description = "Starts an embedded HTTP server to expose program data. Port configurable via Tool Options."
+        status = PluginStatus.RELEASED,
+        packageName = ghidra.app.DeveloperPluginPackage.NAME,
+        category = PluginCategoryNames.ANALYSIS,
+        shortDescription = "HTTP server plugin",
+        description = "Starts an embedded HTTP server to expose program data. Port configurable via Tool Options."
 )
 public class GhidraMCPPlugin extends Plugin {
 
@@ -79,9 +83,9 @@ public class GhidraMCPPlugin extends Plugin {
         // Register the configuration option
         Options options = tool.getOptions(OPTION_CATEGORY_NAME);
         options.registerOption(PORT_OPTION_NAME, DEFAULT_PORT,
-            null, // No help location for now
-            "The network port number the embedded HTTP server will listen on. " +
-            "Requires Ghidra restart or plugin reload to take effect after changing.");
+                null, // No help location for now
+                "The network port number the embedded HTTP server will listen on. " +
+                        "Requires Ghidra restart or plugin reload to take effect after changing.");
 
         try {
             startServer();
@@ -192,7 +196,7 @@ public class GhidraMCPPlugin extends Plugin {
         });
 
         // New API endpoints based on requirements
-        
+
         server.createContext("/get_function_by_address", exchange -> {
             Map<String, String> qparams = parseQueryParams(exchange);
             String address = qparams.get("address");
@@ -239,6 +243,14 @@ public class GhidraMCPPlugin extends Plugin {
             sendResponse(exchange, success ? "Comment set successfully" : "Failed to set comment");
         });
 
+        server.createContext("/set_plate_comment", exchange -> {
+            Map<String, String> params = parsePostParams(exchange);
+            String address = params.get("address");
+            String comment = params.get("comment");
+            boolean success = setPlateComment(address, comment);
+            sendResponse(exchange, success ? "Plate comment set successfully" : "Failed to set plate comment");
+        });
+
         server.createContext("/rename_function_by_address", exchange -> {
             Map<String, String> params = parsePostParams(exchange);
             String functionAddress = params.get("function_address");
@@ -277,8 +289,8 @@ public class GhidraMCPPlugin extends Plugin {
             // Capture detailed information about setting the type
             StringBuilder responseMsg = new StringBuilder();
             responseMsg.append("Setting variable type: ").append(variableName)
-                      .append(" to ").append(newType)
-                      .append(" in function at ").append(functionAddress).append("\n\n");
+                    .append(" to ").append(newType)
+                    .append(" in function at ").append(functionAddress).append("\n\n");
 
             // Attempt to find the data type in various categories
             Program program = getCurrentProgram();
@@ -339,6 +351,80 @@ public class GhidraMCPPlugin extends Plugin {
             int limit = parseIntOrDefault(qparams.get("limit"), 100);
             String filter = qparams.get("filter");
             sendResponse(exchange, listDefinedStrings(offset, limit, filter));
+        });
+
+        // Raw memory access endpoints
+        server.createContext("/read_bytes", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String address = qparams.get("address");
+            int length = parseIntOrDefault(qparams.get("length"), 16);
+            sendResponse(exchange, readBytes(address, length));
+        });
+
+        server.createContext("/read_word", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String address = qparams.get("address");
+            sendResponse(exchange, readWord(address));
+        });
+
+        server.createContext("/get_label_at", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String address = qparams.get("address");
+            sendResponse(exchange, getLabelAt(address));
+        });
+
+        server.createContext("/list_labels_in_range", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String start = qparams.get("start");
+            String end   = qparams.get("end");
+            sendResponse(exchange, listLabelsInRange(start, end));
+        });
+
+        server.createContext("/get_data_at", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String address = qparams.get("address");
+            sendResponse(exchange, getDataAt(address));
+        });
+
+        server.createContext("/list_data_in_range", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String start  = qparams.get("start");
+            String end    = qparams.get("end");
+            int offset    = parseIntOrDefault(qparams.get("offset"), 0);
+            int limit     = parseIntOrDefault(qparams.get("limit"), 100);
+            sendResponse(exchange, listDataInRange(start, end, offset, limit));
+        });
+
+        server.createContext("/disassemble_range", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String start = qparams.get("start");
+            String end   = qparams.get("end");
+            sendResponse(exchange, disassembleRange(start, end));
+        });
+
+        server.createContext("/resolve_pointer", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String address = qparams.get("address");
+            sendResponse(exchange, resolvePointer(address));
+        });
+
+        server.createContext("/get_comment_at", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String address = qparams.get("address");
+            sendResponse(exchange, getCommentAt(address));
+        });
+
+        server.createContext("/search_bytes", exchange -> {
+            Map<String, String> qparams = parseQueryParams(exchange);
+            String hex   = qparams.get("hex");
+            String start = qparams.get("start");
+            String end   = qparams.get("end");
+            int limit    = parseIntOrDefault(qparams.get("limit"), 20);
+            sendResponse(exchange, searchBytes(hex, start, end, limit));
+        });
+
+        server.createContext("/get_entry_points", exchange -> {
+            sendResponse(exchange, getEntryPoints());
         });
 
         server.setExecutor(null);
@@ -454,9 +540,9 @@ public class GhidraMCPPlugin extends Plugin {
                     String label   = data.getLabel() != null ? data.getLabel() : "(unnamed)";
                     String valRepr = data.getDefaultValueRepresentation();
                     lines.add(String.format("%s: %s = %s",
-                        data.getAddress(),
-                        escapeNonAscii(label),
-                        escapeNonAscii(valRepr)
+                            data.getAddress(),
+                            escapeNonAscii(label),
+                            escapeNonAscii(valRepr)
                     ));
                 }
             }
@@ -468,7 +554,7 @@ public class GhidraMCPPlugin extends Plugin {
         Program program = getCurrentProgram();
         if (program == null) return "No program loaded";
         if (searchTerm == null || searchTerm.isEmpty()) return "Search term is required";
-    
+
         List<String> matches = new ArrayList<>();
         for (Function func : program.getFunctionManager().getFunctions(true)) {
             String name = func.getName();
@@ -477,14 +563,14 @@ public class GhidraMCPPlugin extends Plugin {
                 matches.add(String.format("%s @ %s", name, func.getEntryPoint()));
             }
         }
-    
+
         Collections.sort(matches);
-    
+
         if (matches.isEmpty()) {
             return "No functions matching '" + searchTerm + "'";
         }
         return paginateList(matches, offset, limit);
-    }    
+    }
 
     // ----------------------------------------------------------------------------------
     // Logic for rename, decompile, etc.
@@ -498,7 +584,7 @@ public class GhidraMCPPlugin extends Plugin {
         for (Function func : program.getFunctionManager().getFunctions(true)) {
             if (func.getName().equals(name)) {
                 DecompileResults result =
-                    decomp.decompileFunction(func, 30, new ConsoleTaskMonitor());
+                        decomp.decompileFunction(func, 30, new ConsoleTaskMonitor());
                 if (result != null && result.decompileCompleted()) {
                     return result.getDecompiledFunction().getC();
                 } else {
@@ -613,7 +699,7 @@ public class GhidraMCPPlugin extends Plugin {
         while (symbols.hasNext()) {
             HighSymbol symbol = symbols.next();
             String symbolName = symbol.getName();
-            
+
             if (symbolName.equals(oldVarName)) {
                 highSymbol = symbol;
             }
@@ -633,18 +719,18 @@ public class GhidraMCPPlugin extends Plugin {
         AtomicBoolean successFlag = new AtomicBoolean(false);
 
         try {
-            SwingUtilities.invokeAndWait(() -> {           
+            SwingUtilities.invokeAndWait(() -> {
                 int tx = program.startTransaction("Rename variable");
                 try {
                     if (commitRequired) {
                         HighFunctionDBUtil.commitParamsToDatabase(highFunction, false,
-                            ReturnCommitOption.NO_COMMIT, finalFunction.getSignatureSource());
+                                ReturnCommitOption.NO_COMMIT, finalFunction.getSignatureSource());
                     }
                     HighFunctionDBUtil.updateDBVariable(
-                        finalHighSymbol,
-                        newVarName,
-                        null,
-                        SourceType.USER_DEFINED
+                            finalHighSymbol,
+                            newVarName,
+                            null,
+                            SourceType.USER_DEFINED
                     );
                     successFlag.set(true);
                 }
@@ -665,39 +751,39 @@ public class GhidraMCPPlugin extends Plugin {
 
     /**
      * Copied from AbstractDecompilerAction.checkFullCommit, it's protected.
-	 * Compare the given HighFunction's idea of the prototype with the Function's idea.
-	 * Return true if there is a difference. If a specific symbol is being changed,
-	 * it can be passed in to check whether or not the prototype is being affected.
-	 * @param highSymbol (if not null) is the symbol being modified
-	 * @param hfunction is the given HighFunction
-	 * @return true if there is a difference (and a full commit is required)
-	 */
-	protected static boolean checkFullCommit(HighSymbol highSymbol, HighFunction hfunction) {
-		if (highSymbol != null && !highSymbol.isParameter()) {
-			return false;
-		}
-		Function function = hfunction.getFunction();
-		Parameter[] parameters = function.getParameters();
-		LocalSymbolMap localSymbolMap = hfunction.getLocalSymbolMap();
-		int numParams = localSymbolMap.getNumParams();
-		if (numParams != parameters.length) {
-			return true;
-		}
+     * Compare the given HighFunction's idea of the prototype with the Function's idea.
+     * Return true if there is a difference. If a specific symbol is being changed,
+     * it can be passed in to check whether or not the prototype is being affected.
+     * @param highSymbol (if not null) is the symbol being modified
+     * @param hfunction is the given HighFunction
+     * @return true if there is a difference (and a full commit is required)
+     */
+    protected static boolean checkFullCommit(HighSymbol highSymbol, HighFunction hfunction) {
+        if (highSymbol != null && !highSymbol.isParameter()) {
+            return false;
+        }
+        Function function = hfunction.getFunction();
+        Parameter[] parameters = function.getParameters();
+        LocalSymbolMap localSymbolMap = hfunction.getLocalSymbolMap();
+        int numParams = localSymbolMap.getNumParams();
+        if (numParams != parameters.length) {
+            return true;
+        }
 
-		for (int i = 0; i < numParams; i++) {
-			HighSymbol param = localSymbolMap.getParamSymbol(i);
-			if (param.getCategoryIndex() != i) {
-				return true;
-			}
-			VariableStorage storage = param.getStorage();
-			// Don't compare using the equals method so that DynamicVariableStorage can match
-			if (0 != storage.compareTo(parameters[i].getVariableStorage())) {
-				return true;
-			}
-		}
+        for (int i = 0; i < numParams; i++) {
+            HighSymbol param = localSymbolMap.getParamSymbol(i);
+            if (param.getCategoryIndex() != i) {
+                return true;
+            }
+            VariableStorage storage = param.getStorage();
+            // Don't compare using the equals method so that DynamicVariableStorage can match
+            if (0 != storage.compareTo(parameters[i].getVariableStorage())) {
+                return true;
+            }
+        }
 
-		return false;
-	}
+        return false;
+    }
 
     // ----------------------------------------------------------------------------------
     // New methods to implement the new functionalities
@@ -718,12 +804,12 @@ public class GhidraMCPPlugin extends Plugin {
             if (func == null) return "No function found at address " + addressStr;
 
             return String.format("Function: %s at %s\nSignature: %s\nEntry: %s\nBody: %s - %s",
-                func.getName(),
-                func.getEntryPoint(),
-                func.getSignature(),
-                func.getEntryPoint(),
-                func.getBody().getMinAddress(),
-                func.getBody().getMaxAddress());
+                    func.getName(),
+                    func.getEntryPoint(),
+                    func.getSignature(),
+                    func.getEntryPoint(),
+                    func.getBody().getMinAddress(),
+                    func.getBody().getMaxAddress());
         } catch (Exception e) {
             return "Error getting function: " + e.getMessage();
         }
@@ -757,9 +843,9 @@ public class GhidraMCPPlugin extends Plugin {
         if (func == null) return "No function at current location: " + location.getAddress();
 
         return String.format("Function: %s at %s\nSignature: %s",
-            func.getName(),
-            func.getEntryPoint(),
-            func.getSignature());
+                func.getName(),
+                func.getEntryPoint(),
+                func.getSignature());
     }
 
     /**
@@ -771,9 +857,9 @@ public class GhidraMCPPlugin extends Plugin {
 
         StringBuilder result = new StringBuilder();
         for (Function func : program.getFunctionManager().getFunctions(true)) {
-            result.append(String.format("%s at %s\n", 
-                func.getName(), 
-                func.getEntryPoint()));
+            result.append(String.format("%s at %s\n",
+                    func.getName(),
+                    func.getEntryPoint()));
         }
 
         return result.toString();
@@ -808,9 +894,9 @@ public class GhidraMCPPlugin extends Plugin {
             decomp.openProgram(program);
             DecompileResults result = decomp.decompileFunction(func, 30, new ConsoleTaskMonitor());
 
-            return (result != null && result.decompileCompleted()) 
-                ? result.getDecompiledFunction().getC() 
-                : "Decompilation failed";
+            return (result != null && result.decompileCompleted())
+                    ? result.getDecompiledFunction().getC()
+                    : "Decompilation failed";
         } catch (Exception e) {
             return "Error decompiling function: " + e.getMessage();
         }
@@ -843,17 +929,17 @@ public class GhidraMCPPlugin extends Plugin {
                 String comment = listing.getComment(CodeUnit.EOL_COMMENT, instr.getAddress());
                 comment = (comment != null) ? "; " + comment : "";
 
-                result.append(String.format("%s: %s %s\n", 
-                    instr.getAddress(), 
-                    instr.toString(),
-                    comment));
+                result.append(String.format("%s: %s %s\n",
+                        instr.getAddress(),
+                        instr.toString(),
+                        comment));
             }
 
             return result.toString();
         } catch (Exception e) {
             return "Error disassembling function: " + e.getMessage();
         }
-    }    
+    }
 
     /**
      * Set a comment using the specified comment type (PRE_COMMENT or EOL_COMMENT)
@@ -900,6 +986,14 @@ public class GhidraMCPPlugin extends Plugin {
     }
 
     /**
+     * Set a plate comment at the given address — appears as a banner above the instruction
+     * or data in the listing view, making it ideal for documenting routine entry points.
+     */
+    private boolean setPlateComment(String addressStr, String comment) {
+        return setCommentAtAddress(addressStr, comment, CodeUnit.PLATE_COMMENT, "Set plate comment");
+    }
+
+    /**
      * Class to hold the result of a prototype setting operation
      */
     private static class PrototypeResult {
@@ -926,8 +1020,8 @@ public class GhidraMCPPlugin extends Plugin {
     private boolean renameFunctionByAddress(String functionAddrStr, String newName) {
         Program program = getCurrentProgram();
         if (program == null) return false;
-        if (functionAddrStr == null || functionAddrStr.isEmpty() || 
-            newName == null || newName.isEmpty()) {
+        if (functionAddrStr == null || functionAddrStr.isEmpty() ||
+                newName == null || newName.isEmpty()) {
             return false;
         }
 
@@ -985,8 +1079,8 @@ public class GhidraMCPPlugin extends Plugin {
         final AtomicBoolean success = new AtomicBoolean(false);
 
         try {
-            SwingUtilities.invokeAndWait(() -> 
-                applyFunctionPrototype(program, functionAddrStr, prototype, success, errorMessage));
+            SwingUtilities.invokeAndWait(() ->
+                    applyFunctionPrototype(program, functionAddrStr, prototype, success, errorMessage));
         } catch (InterruptedException | InvocationTargetException e) {
             String msg = "Failed to set function prototype on Swing thread: " + e.getMessage();
             errorMessage.append(msg);
@@ -999,8 +1093,8 @@ public class GhidraMCPPlugin extends Plugin {
     /**
      * Helper method that applies the function prototype within a transaction
      */
-    private void applyFunctionPrototype(Program program, String functionAddrStr, String prototype, 
-                                       AtomicBoolean success, StringBuilder errorMessage) {
+    private void applyFunctionPrototype(Program program, String functionAddrStr, String prototype,
+                                        AtomicBoolean success, StringBuilder errorMessage) {
         try {
             // Get the address and function
             Address addr = program.getAddressFactory().getAddress(functionAddrStr);
@@ -1035,9 +1129,9 @@ public class GhidraMCPPlugin extends Plugin {
         int txComment = program.startTransaction("Add prototype comment");
         try {
             program.getListing().setComment(
-                func.getEntryPoint(), 
-                CodeUnit.PLATE_COMMENT, 
-                "Setting prototype: " + prototype
+                    func.getEntryPoint(),
+                    CodeUnit.PLATE_COMMENT,
+                    "Setting prototype: " + prototype
             );
         } finally {
             program.endTransaction(txComment, true);
@@ -1048,7 +1142,7 @@ public class GhidraMCPPlugin extends Plugin {
      * Parse and apply the function signature with error handling
      */
     private void parseFunctionSignatureAndApply(Program program, Address addr, String prototype,
-                                              AtomicBoolean success, StringBuilder errorMessage) {
+                                                AtomicBoolean success, StringBuilder errorMessage) {
         // Use ApplyFunctionSignatureCmd to parse and apply the signature
         int txProto = program.startTransaction("Set function prototype");
         try {
@@ -1056,12 +1150,12 @@ public class GhidraMCPPlugin extends Plugin {
             DataTypeManager dtm = program.getDataTypeManager();
 
             // Get data type manager service
-            ghidra.app.services.DataTypeManagerService dtms = 
-                tool.getService(ghidra.app.services.DataTypeManagerService.class);
+            ghidra.app.services.DataTypeManagerService dtms =
+                    tool.getService(ghidra.app.services.DataTypeManagerService.class);
 
             // Create function signature parser
-            ghidra.app.util.parser.FunctionSignatureParser parser = 
-                new ghidra.app.util.parser.FunctionSignatureParser(dtm, dtms);
+            ghidra.app.util.parser.FunctionSignatureParser parser =
+                    new ghidra.app.util.parser.FunctionSignatureParser(dtm, dtms);
 
             // Parse the prototype into a function signature
             ghidra.program.model.data.FunctionDefinitionDataType sig = parser.parse(null, prototype);
@@ -1074,9 +1168,9 @@ public class GhidraMCPPlugin extends Plugin {
             }
 
             // Create and apply the command
-            ghidra.app.cmd.function.ApplyFunctionSignatureCmd cmd = 
-                new ghidra.app.cmd.function.ApplyFunctionSignatureCmd(
-                    addr, sig, SourceType.USER_DEFINED);
+            ghidra.app.cmd.function.ApplyFunctionSignatureCmd cmd =
+                    new ghidra.app.cmd.function.ApplyFunctionSignatureCmd(
+                            addr, sig, SourceType.USER_DEFINED);
 
             // Apply the command to the program
             boolean cmdResult = cmd.applyTo(program, new ConsoleTaskMonitor());
@@ -1105,17 +1199,17 @@ public class GhidraMCPPlugin extends Plugin {
         // Input validation
         Program program = getCurrentProgram();
         if (program == null) return false;
-        if (functionAddrStr == null || functionAddrStr.isEmpty() || 
-            variableName == null || variableName.isEmpty() ||
-            newType == null || newType.isEmpty()) {
+        if (functionAddrStr == null || functionAddrStr.isEmpty() ||
+                variableName == null || variableName.isEmpty() ||
+                newType == null || newType.isEmpty()) {
             return false;
         }
 
         AtomicBoolean success = new AtomicBoolean(false);
 
         try {
-            SwingUtilities.invokeAndWait(() -> 
-                applyVariableType(program, functionAddrStr, variableName, newType, success));
+            SwingUtilities.invokeAndWait(() ->
+                    applyVariableType(program, functionAddrStr, variableName, newType, success));
         } catch (InterruptedException | InvocationTargetException e) {
             Msg.error(this, "Failed to execute set variable type on Swing thread", e);
         }
@@ -1126,8 +1220,8 @@ public class GhidraMCPPlugin extends Plugin {
     /**
      * Helper method that performs the actual variable type change
      */
-    private void applyVariableType(Program program, String functionAddrStr, 
-                                  String variableName, String newType, AtomicBoolean success) {
+    private void applyVariableType(Program program, String functionAddrStr,
+                                   String variableName, String newType, AtomicBoolean success) {
         try {
             // Find the function
             Address addr = program.getAddressFactory().getAddress(functionAddrStr);
@@ -1163,8 +1257,8 @@ public class GhidraMCPPlugin extends Plugin {
                 return;
             }
 
-            Msg.info(this, "Found high variable for: " + variableName + 
-                     " with current type " + highVar.getDataType().getName());
+            Msg.info(this, "Found high variable for: " + variableName +
+                    " with current type " + highVar.getDataType().getName());
 
             // Find the data type
             DataTypeManager dtm = program.getDataTypeManager();
@@ -1227,10 +1321,10 @@ public class GhidraMCPPlugin extends Plugin {
         try {
             // Use HighFunctionDBUtil to update the variable with the new type
             HighFunctionDBUtil.updateDBVariable(
-                symbol,                // The high symbol to modify
-                symbol.getName(),      // Keep original name
-                dataType,              // The new data type
-                SourceType.USER_DEFINED // Mark as user-defined
+                    symbol,                // The high symbol to modify
+                    symbol.getName(),      // Keep original name
+                    dataType,              // The new data type
+                    SourceType.USER_DEFINED // Mark as user-defined
             );
 
             success.set(true);
@@ -1253,21 +1347,21 @@ public class GhidraMCPPlugin extends Plugin {
         try {
             Address addr = program.getAddressFactory().getAddress(addressStr);
             ReferenceManager refManager = program.getReferenceManager();
-            
+
             ReferenceIterator refIter = refManager.getReferencesTo(addr);
-            
+
             List<String> refs = new ArrayList<>();
             while (refIter.hasNext()) {
                 Reference ref = refIter.next();
                 Address fromAddr = ref.getFromAddress();
                 RefType refType = ref.getReferenceType();
-                
+
                 Function fromFunc = program.getFunctionManager().getFunctionContaining(fromAddr);
                 String funcInfo = (fromFunc != null) ? " in " + fromFunc.getName() : "";
-                
+
                 refs.add(String.format("From %s%s [%s]", fromAddr, funcInfo, refType.getName()));
             }
-            
+
             return paginateList(refs, offset, limit);
         } catch (Exception e) {
             return "Error getting references to address: " + e.getMessage();
@@ -1285,14 +1379,14 @@ public class GhidraMCPPlugin extends Plugin {
         try {
             Address addr = program.getAddressFactory().getAddress(addressStr);
             ReferenceManager refManager = program.getReferenceManager();
-            
+
             Reference[] references = refManager.getReferencesFrom(addr);
-            
+
             List<String> refs = new ArrayList<>();
             for (Reference ref : references) {
                 Address toAddr = ref.getToAddress();
                 RefType refType = ref.getReferenceType();
-                
+
                 String targetInfo = "";
                 Function toFunc = program.getFunctionManager().getFunctionAt(toAddr);
                 if (toFunc != null) {
@@ -1303,10 +1397,10 @@ public class GhidraMCPPlugin extends Plugin {
                         targetInfo = " to data " + (data.getLabel() != null ? data.getLabel() : data.getPathName());
                     }
                 }
-                
+
                 refs.add(String.format("To %s%s [%s]", toAddr, targetInfo, refType.getName()));
             }
-            
+
             return paginateList(refs, offset, limit);
         } catch (Exception e) {
             return "Error getting references from address: " + e.getMessage();
@@ -1328,53 +1422,603 @@ public class GhidraMCPPlugin extends Plugin {
                 if (function.getName().equals(functionName)) {
                     Address entryPoint = function.getEntryPoint();
                     ReferenceIterator refIter = program.getReferenceManager().getReferencesTo(entryPoint);
-                    
+
                     while (refIter.hasNext()) {
                         Reference ref = refIter.next();
                         Address fromAddr = ref.getFromAddress();
                         RefType refType = ref.getReferenceType();
-                        
+
                         Function fromFunc = funcManager.getFunctionContaining(fromAddr);
                         String funcInfo = (fromFunc != null) ? " in " + fromFunc.getName() : "";
-                        
+
                         refs.add(String.format("From %s%s [%s]", fromAddr, funcInfo, refType.getName()));
                     }
                 }
             }
-            
+
             if (refs.isEmpty()) {
                 return "No references found to function: " + functionName;
             }
-            
+
             return paginateList(refs, offset, limit);
         } catch (Exception e) {
             return "Error getting function references: " + e.getMessage();
         }
     }
 
-/**
- * List all defined strings in the program with their addresses
- */
+    // ----------------------------------------------------------------------------------
+    // Raw memory / label access methods
+    // ----------------------------------------------------------------------------------
+
+    /**
+     * Read raw bytes from any address, including overlay addresses like "UNIPAK_ROM2::618f".
+     * Returns a plain-text response of the form:
+     *   address=UNIPAK_ROM2::618f label=FAMILY_PIN_TABLE length=172
+     *   A1 6C 20 03 A2 6C 28 05 ...
+     *
+     * The two-line format keeps it easy to parse in the Python bridge and for human reading.
+     */
+    private String readBytes(String addressStr, int length) {
+        if (addressStr == null || addressStr.isEmpty()) return "Address is required";
+
+        // Cap to avoid enormous responses
+        if (length < 1)    length = 1;
+        if (length > 4096) length = 4096;
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        try {
+            Address addr = program.getAddressFactory().getAddress(addressStr);
+            if (addr == null) return "Invalid address: " + addressStr;
+
+            Memory memory = program.getMemory();
+            byte[] buf = new byte[length];
+            int bytesRead;
+            try {
+                bytesRead = memory.getBytes(addr, buf);
+            } catch (MemoryAccessException e) {
+                return "Memory access error at " + addressStr + ": " + e.getMessage();
+            }
+
+            // Primary label at start address (empty string if none)
+            String label = "";
+            Symbol sym = program.getSymbolTable().getPrimarySymbol(addr);
+            if (sym != null) label = sym.getName();
+
+            // Build space-separated uppercase hex string
+            StringBuilder hex = new StringBuilder();
+            for (int i = 0; i < bytesRead; i++) {
+                if (i > 0) hex.append(' ');
+                hex.append(String.format("%02X", buf[i] & 0xFF));
+            }
+
+            return String.format("address=%s label=%s length=%d\n%s",
+                    addressStr, label, bytesRead, hex.toString());
+
+        } catch (Exception e) {
+            return "Error reading bytes: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Return the primary symbol name (and all symbol names) at a given address.
+     * Response is plain text, one item per line:
+     *   primary=FAMILY_PIN_TABLE
+     *   space=UNIPAK_ROM2
+     *   all=FAMILY_PIN_TABLE
+     */
+    private String getLabelAt(String addressStr) {
+        if (addressStr == null || addressStr.isEmpty()) return "Address is required";
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        try {
+            Address addr = program.getAddressFactory().getAddress(addressStr);
+            if (addr == null) return "Invalid address: " + addressStr;
+
+            SymbolTable symTable = program.getSymbolTable();
+            Symbol primary = symTable.getPrimarySymbol(addr);
+            String primaryName = (primary != null) ? primary.getName() : "(none)";
+            String spaceName = addr.getAddressSpace().getName();
+
+            Symbol[] allSyms = symTable.getSymbols(addr);
+            StringBuilder sb = new StringBuilder();
+            sb.append("primary=").append(primaryName).append('\n');
+            sb.append("space=").append(spaceName).append('\n');
+            for (Symbol s : allSyms) {
+                sb.append("all=").append(s.getName()).append('\n');
+            }
+            return sb.toString().trim();
+
+        } catch (Exception e) {
+            return "Error getting label: " + e.getMessage();
+        }
+    }
+
+    /**
+     * List all symbols in an address range (inclusive).
+     * Response is plain text, one symbol per line:
+     *   UNIPAK_ROM2::618f  FAMILY_PIN_TABLE
+     *   UNIPAK_ROM2::6193  (unnamed)
+     *   ...
+     */
+    private String listLabelsInRange(String startStr, String endStr) {
+        if (startStr == null || startStr.isEmpty()) return "Start address is required";
+        if (endStr   == null || endStr.isEmpty())   return "End address is required";
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        try {
+            Address startAddr = program.getAddressFactory().getAddress(startStr);
+            Address endAddr   = program.getAddressFactory().getAddress(endStr);
+            if (startAddr == null) return "Invalid start address: " + startStr;
+            if (endAddr   == null) return "Invalid end address: "   + endStr;
+
+            SymbolTable symTable = program.getSymbolTable();
+            SymbolIterator iter = symTable.getSymbolIterator(startAddr, true);
+
+            StringBuilder sb = new StringBuilder();
+            while (iter.hasNext()) {
+                Symbol sym = iter.next();
+                if (sym.getAddress().compareTo(endAddr) > 0) break;
+                String name = sym.getName();
+                if (name == null || name.isEmpty()) name = "(unnamed)";
+                sb.append(sym.getAddress()).append('\t').append(escapeNonAscii(name)).append('\n');
+            }
+
+            return sb.length() > 0 ? sb.toString().trim() : "No labels found in range";
+
+        } catch (Exception e) {
+            return "Error listing labels: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Return Ghidra's typed data at a specific address: type, size, value, and label.
+     * Response:
+     *   address=UNIPAK_ROM2::618f
+     *   label=FAMILY_PIN_TABLE
+     *   type=word
+     *   size=2
+     *   value=0x6C20
+     */
+    private String getDataAt(String addressStr) {
+        if (addressStr == null || addressStr.isEmpty()) return "Address is required";
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        try {
+            Address addr = program.getAddressFactory().getAddress(addressStr);
+            if (addr == null) return "Invalid address: " + addressStr;
+
+            Listing listing = program.getListing();
+            Data data = listing.getDataAt(addr);
+
+            String label = "";
+            Symbol sym = program.getSymbolTable().getPrimarySymbol(addr);
+            if (sym != null) label = sym.getName();
+
+            if (data == null) {
+                try {
+                    byte b = program.getMemory().getByte(addr);
+                    return String.format("address=%s\nlabel=%s\ntype=undefined\nsize=1\nvalue=0x%02X",
+                            addressStr, label, b & 0xFF);
+                } catch (MemoryAccessException e) {
+                    return String.format("address=%s\nlabel=%s\ntype=undefined\nsize=?\nvalue=?",
+                            addressStr, label);
+                }
+            }
+
+            String typeName  = data.getDataType().getName();
+            int    size      = data.getLength();
+            String valueRepr = escapeNonAscii(data.getDefaultValueRepresentation());
+
+            return String.format("address=%s\nlabel=%s\ntype=%s\nsize=%d\nvalue=%s",
+                    addressStr, label, typeName, size, valueRepr);
+
+        } catch (Exception e) {
+            return "Error getting data: " + e.getMessage();
+        }
+    }
+
+    /**
+     * List all defined data items within an address range (inclusive), with pagination.
+     * Response: tab-separated columns — address, label, type, value — one per line.
+     */
+    private String listDataInRange(String startStr, String endStr, int offset, int limit) {
+        if (startStr == null || startStr.isEmpty()) return "Start address is required";
+        if (endStr   == null || endStr.isEmpty())   return "End address is required";
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        try {
+            Address startAddr = program.getAddressFactory().getAddress(startStr);
+            Address endAddr   = program.getAddressFactory().getAddress(endStr);
+            if (startAddr == null) return "Invalid start address: " + startStr;
+            if (endAddr   == null) return "Invalid end address: "   + endStr;
+
+            Listing listing = program.getListing();
+            DataIterator it = listing.getDefinedData(startAddr, true);
+
+            List<String> lines = new ArrayList<>();
+            while (it.hasNext()) {
+                Data data = it.next();
+                if (data.getAddress().compareTo(endAddr) > 0) break;
+                String lbl      = data.getLabel() != null ? data.getLabel() : "(unnamed)";
+                String typeName = data.getDataType().getName();
+                String val      = escapeNonAscii(data.getDefaultValueRepresentation());
+                lines.add(String.format("%s\t%s\t%s\t%s",
+                        data.getAddress(), escapeNonAscii(lbl), typeName, val));
+            }
+
+            if (lines.isEmpty()) return "No defined data in range";
+            return paginateList(lines, offset, limit);
+
+        } catch (Exception e) {
+            return "Error listing data in range: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Disassemble a raw address range, whether or not it contains a defined function.
+     * This is the key tool for M6800 code that isn't wrapped in a Ghidra function,
+     * including jump tables and trampolines between labelled functions.
+     *
+     * Response: one instruction per line:
+     *   UNIPAK_ROM2::618f  LDX #0x6193   ; optional comment
+     */
+    private String disassembleRange(String startStr, String endStr) {
+        if (startStr == null || startStr.isEmpty()) return "Start address is required";
+        if (endStr   == null || endStr.isEmpty())   return "End address is required";
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        try {
+            Address startAddr = program.getAddressFactory().getAddress(startStr);
+            Address endAddr   = program.getAddressFactory().getAddress(endStr);
+            if (startAddr == null) return "Invalid start address: " + startStr;
+            if (endAddr   == null) return "Invalid end address: "   + endStr;
+
+            Listing listing = program.getListing();
+            InstructionIterator instructions = listing.getInstructions(startAddr, true);
+
+            StringBuilder result = new StringBuilder();
+            while (instructions.hasNext()) {
+                Instruction instr = instructions.next();
+                if (instr.getAddress().compareTo(endAddr) > 0) break;
+
+                String comment = listing.getComment(CodeUnit.EOL_COMMENT, instr.getAddress());
+                String commentStr = (comment != null && !comment.isEmpty()) ? " ; " + comment : "";
+
+                result.append(String.format("%s\t%s%s\n",
+                        instr.getAddress(), instr.toString(), commentStr));
+            }
+
+            return result.length() > 0 ? result.toString().trim() : "No instructions found in range";
+
+        } catch (Exception e) {
+            return "Error disassembling range: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Read the big-endian 16-bit pointer stored at an address and resolve it to a label.
+     * Combines read_word + get_label_at into one call — the natural operation when
+     * walking M6800 pointer tables.
+     *
+     * Response:
+     *   ptr_address=UNIPAK_ROM2::6190
+     *   raw_bytes=6C 20
+     *   target=0x6C20
+     *   target_address=UNIPAK_ROM2::6c20
+     *   target_label=SOME_FUNCTION
+     */
+    private String resolvePointer(String addressStr) {
+        if (addressStr == null || addressStr.isEmpty()) return "Address is required";
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        try {
+            Address addr = program.getAddressFactory().getAddress(addressStr);
+            if (addr == null) return "Invalid address: " + addressStr;
+
+            Memory memory = program.getMemory();
+            byte[] buf = new byte[2];
+            try {
+                memory.getBytes(addr, buf);
+            } catch (MemoryAccessException e) {
+                return "Memory access error at " + addressStr + ": " + e.getMessage();
+            }
+
+            int wordVal = ((buf[0] & 0xFF) << 8) | (buf[1] & 0xFF);
+
+            // Try same overlay space first, then default space
+            Address targetAddr = null;
+            String  targetLabel = "";
+
+            AddressSpace[] spaces = new AddressSpace[]{
+                    addr.getAddressSpace(),
+                    program.getAddressFactory().getDefaultAddressSpace()
+            };
+            for (AddressSpace space : spaces) {
+                try {
+                    Address candidate = space.getAddress(wordVal);
+                    Symbol sym = program.getSymbolTable().getPrimarySymbol(candidate);
+                    if (sym != null) {
+                        targetAddr  = candidate;
+                        targetLabel = sym.getName();
+                        break;
+                    }
+                    if (targetAddr == null) targetAddr = candidate;
+                } catch (Exception ignored) { }
+            }
+
+            String targetAddrStr = (targetAddr != null)
+                    ? targetAddr.toString()
+                    : String.format("0x%04X", wordVal);
+
+            return String.format(
+                    "ptr_address=%s\nraw_bytes=%02X %02X\ntarget=0x%04X\ntarget_address=%s\ntarget_label=%s",
+                    addressStr, buf[0] & 0xFF, buf[1] & 0xFF, wordVal, targetAddrStr, targetLabel);
+
+        } catch (Exception e) {
+            return "Error resolving pointer: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Read all comment types at a given address.
+     * Complements the existing set_decompiler_comment / set_disassembly_comment endpoints.
+     *
+     * Response:
+     *   address=UNIPAK_ROM2::618f
+     *   eol=end-of-line comment (or empty)
+     *   pre=pre comment
+     *   plate=plate comment
+     *   post=post comment
+     *   repeatable=repeatable comment
+     */
+    private String getCommentAt(String addressStr) {
+        if (addressStr == null || addressStr.isEmpty()) return "Address is required";
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        try {
+            Address addr = program.getAddressFactory().getAddress(addressStr);
+            if (addr == null) return "Invalid address: " + addressStr;
+
+            Listing listing = program.getListing();
+            String eol        = listing.getComment(CodeUnit.EOL_COMMENT,        addr);
+            String pre        = listing.getComment(CodeUnit.PRE_COMMENT,        addr);
+            String plate      = listing.getComment(CodeUnit.PLATE_COMMENT,      addr);
+            String post       = listing.getComment(CodeUnit.POST_COMMENT,       addr);
+            String repeatable = listing.getComment(CodeUnit.REPEATABLE_COMMENT, addr);
+
+            return String.format("address=%s\neol=%s\npre=%s\nplate=%s\npost=%s\nrepeatable=%s",
+                    addressStr,
+                    eol        != null ? escapeNonAscii(eol)        : "",
+                    pre        != null ? escapeNonAscii(pre)        : "",
+                    plate      != null ? escapeNonAscii(plate)      : "",
+                    post       != null ? escapeNonAscii(post)       : "",
+                    repeatable != null ? escapeNonAscii(repeatable) : "");
+
+        } catch (Exception e) {
+            return "Error getting comments: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Read the big-endian 16-bit word at an address and return its value and any
+     * label at that value treated as an address.
+     * Simpler than resolve_pointer when you just want the numeric value.
+     *
+     * Response:
+     *   address=UNIPAK_ROM2::6190
+     *   label=
+     *   word=0x6C20 (27680)
+     *   target_label=SOME_FUNCTION
+     */
+    private String readWord(String addressStr) {
+        if (addressStr == null || addressStr.isEmpty()) return "Address is required";
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        try {
+            Address addr = program.getAddressFactory().getAddress(addressStr);
+            if (addr == null) return "Invalid address: " + addressStr;
+
+            Memory memory = program.getMemory();
+            byte[] buf = new byte[2];
+            try {
+                memory.getBytes(addr, buf);
+            } catch (MemoryAccessException e) {
+                return "Memory access error at " + addressStr + ": " + e.getMessage();
+            }
+
+            int wordVal = ((buf[0] & 0xFF) << 8) | (buf[1] & 0xFF);
+
+            String label = "";
+            Symbol sym = program.getSymbolTable().getPrimarySymbol(addr);
+            if (sym != null) label = sym.getName();
+
+            // Try to find a label at the target value as an address
+            String targetLabel = "";
+            for (AddressSpace space : new AddressSpace[]{
+                    addr.getAddressSpace(),
+                    program.getAddressFactory().getDefaultAddressSpace()}) {
+                try {
+                    Address tgt = space.getAddress(wordVal);
+                    Symbol ts = program.getSymbolTable().getPrimarySymbol(tgt);
+                    if (ts != null) { targetLabel = ts.getName(); break; }
+                } catch (Exception ignored) { }
+            }
+
+            return String.format("address=%s\nlabel=%s\nword=0x%04X (%d)\ntarget_label=%s",
+                    addressStr, label, wordVal, wordVal, targetLabel);
+
+        } catch (Exception e) {
+            return "Error reading word: " + e.getMessage();
+        }
+    }
+
+    /**
+     * Search for a byte pattern within an optional address range.
+     * hex is a hex string with or without spaces, e.g. "A1 6C 20" or "A16C20".
+     * start/end are optional; if omitted the entire program is searched.
+     * Returns up to limit matches (default 20, max 200).
+     *
+     * Response: one match per line:
+     *   UNIPAK_ROM2::618f  A1 6C 20  [FAMILY_PIN_TABLE]
+     */
+    private String searchBytes(String hexPattern, String startStr, String endStr, int limit) {
+        if (hexPattern == null || hexPattern.isEmpty()) return "hex pattern is required";
+
+        hexPattern = hexPattern.replaceAll("\\s+", "").toUpperCase();
+        if (hexPattern.length() % 2 != 0) return "hex pattern must have an even number of hex digits";
+
+        byte[] pattern = new byte[hexPattern.length() / 2];
+        try {
+            for (int i = 0; i < pattern.length; i++) {
+                pattern[i] = (byte) Integer.parseInt(hexPattern.substring(i * 2, i * 2 + 2), 16);
+            }
+        } catch (NumberFormatException e) {
+            return "Invalid hex pattern: " + e.getMessage();
+        }
+
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        try {
+            Memory memory = program.getMemory();
+
+            Address startAddr = null;
+            Address endAddr   = null;
+            if (startStr != null && !startStr.isEmpty())
+                startAddr = program.getAddressFactory().getAddress(startStr);
+            if (endStr   != null && !endStr.isEmpty())
+                endAddr   = program.getAddressFactory().getAddress(endStr);
+
+            // Build search set from all initialized blocks, filtered to range
+            AddressSet searchSet = new AddressSet();
+            for (MemoryBlock block : memory.getBlocks()) {
+                if (!block.isInitialized()) continue;
+                Address bs = block.getStart();
+                Address be = block.getEnd();
+                if (startAddr != null && be.compareTo(startAddr)  < 0) continue;
+                if (endAddr   != null && bs.compareTo(endAddr)    > 0) continue;
+                Address from = (startAddr != null && bs.compareTo(startAddr) < 0) ? startAddr : bs;
+                Address to   = (endAddr   != null && be.compareTo(endAddr)   > 0) ? endAddr   : be;
+                try { searchSet.addRange(from, to); } catch (Exception ignored) { }
+            }
+
+            if (limit < 1)   limit = 1;
+            if (limit > 200) limit = 200;
+
+            // Build display hex string once
+            StringBuilder hexDisplay = new StringBuilder();
+            for (int i = 0; i < pattern.length; i++) {
+                if (i > 0) hexDisplay.append(' ');
+                hexDisplay.append(String.format("%02X", pattern[i] & 0xFF));
+            }
+
+            List<String> matches = new ArrayList<>();
+            Address searchFrom = searchSet.isEmpty() ? null : searchSet.getMinAddress();
+
+            while (searchFrom != null && matches.size() < limit) {
+                Address found = memory.findBytes(searchFrom, pattern, null, true, new ConsoleTaskMonitor());
+                if (found == null) break;
+
+                String lbl = "";
+                Symbol sym = program.getSymbolTable().getPrimarySymbol(found);
+                if (sym != null) lbl = "  [" + sym.getName() + "]";
+
+                matches.add(String.format("%s\t%s%s", found, hexDisplay.toString(), lbl));
+
+                try { searchFrom = found.add(1); }
+                catch (Exception e) { break; }
+            }
+
+            if (matches.isEmpty()) return "No matches found for pattern: " + hexPattern;
+            return String.join("\n", matches);
+
+        } catch (Exception e) {
+            return "Error searching bytes: " + e.getMessage();
+        }
+    }
+
+    /**
+     * List all entry points and interrupt vectors defined in the program.
+     * On M6800 firmware this immediately surfaces the reset/IRQ/NMI/SWI vectors.
+     *
+     * Response: one entry per line:
+     *   address  name  [type]
+     */
+    private String getEntryPoints() {
+        Program program = getCurrentProgram();
+        if (program == null) return "No program loaded";
+
+        SymbolTable symTable = program.getSymbolTable();
+        SymbolIterator it = symTable.getAllSymbols(true);
+
+        Set<String> seenAddrs = new HashSet<>();
+        List<String> lines = new ArrayList<>();
+
+        while (it.hasNext()) {
+            Symbol sym = it.next();
+            String name = sym.getName().toUpperCase();
+            boolean isEntryPoint = sym.isExternalEntryPoint();
+            boolean isVector =
+                    name.contains("VECTOR") || name.contains("RESET") ||
+                            name.contains("IRQ")    || name.contains("NMI")   ||
+                            name.contains("SWI")    || name.contains("RST")   ||
+                            name.contains("ENTRY");
+
+            if (isEntryPoint || isVector) {
+                String addrStr = sym.getAddress().toString();
+                if (seenAddrs.add(addrStr)) {
+                    lines.add(String.format("%s\t%s\t[%s]",
+                            sym.getAddress(),
+                            escapeNonAscii(sym.getName()),
+                            sym.getSymbolType().toString()));
+                }
+            }
+        }
+
+        if (lines.isEmpty()) return "No entry points or vectors found";
+        Collections.sort(lines);
+        return String.join("\n", lines);
+    }
+
+
     private String listDefinedStrings(int offset, int limit, String filter) {
         Program program = getCurrentProgram();
         if (program == null) return "No program loaded";
 
         List<String> lines = new ArrayList<>();
         DataIterator dataIt = program.getListing().getDefinedData(true);
-        
+
         while (dataIt.hasNext()) {
             Data data = dataIt.next();
-            
+
             if (data != null && isStringData(data)) {
                 String value = data.getValue() != null ? data.getValue().toString() : "";
-                
+
                 if (filter == null || value.toLowerCase().contains(filter.toLowerCase())) {
                     String escapedValue = escapeString(value);
                     lines.add(String.format("%s: \"%s\"", data.getAddress(), escapedValue));
                 }
             }
         }
-        
+
         return paginateList(lines, offset, limit);
     }
 
@@ -1383,7 +2027,7 @@ public class GhidraMCPPlugin extends Plugin {
      */
     private boolean isStringData(Data data) {
         if (data == null) return false;
-        
+
         DataType dt = data.getDataType();
         String typeName = dt.getName().toLowerCase();
         return typeName.contains("string") || typeName.contains("char") || typeName.equals("unicode");
@@ -1394,7 +2038,7 @@ public class GhidraMCPPlugin extends Plugin {
      */
     private String escapeString(String input) {
         if (input == null) return "";
-        
+
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < input.length(); i++) {
             char c = input.charAt(i);
@@ -1491,7 +2135,7 @@ public class GhidraMCPPlugin extends Plugin {
                 return dtm.getDataType("/int");
         }
     }
-    
+
     /**
      * Find a data type by name in all categories/folders of the data type manager
      * This searches through all categories rather than just the root
@@ -1515,7 +2159,7 @@ public class GhidraMCPPlugin extends Plugin {
         Iterator<DataType> allTypes = dtm.getAllDataTypes();
         while (allTypes.hasNext()) {
             DataType dt = allTypes.next();
-            // Check if the name matches exactly (case-sensitive) 
+            // Check if the name matches exactly (case-sensitive)
             if (dt.getName().equals(name)) {
                 return dt;
             }

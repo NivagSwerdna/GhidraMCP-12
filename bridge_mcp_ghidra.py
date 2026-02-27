@@ -287,6 +287,210 @@ def list_strings(offset: int = 0, limit: int = 2000, filter: str = None) -> list
         params["filter"] = filter
     return safe_get("strings", params)
 
+# ---------------------------------------------------------------------------
+# Raw memory / label tools
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def read_bytes(address: str, length: int = 16) -> str:
+    """
+    Read raw bytes from any address, including overlay addresses like
+    'UNIPAK_ROM2::618f'.  Returns a two-line response:
+      address=<addr> label=<label> length=<n>
+      XX XX XX XX ...  (space-separated uppercase hex bytes)
+
+    Args:
+        address: Ghidra address string, e.g. "618f" or "UNIPAK_ROM2::618f"
+        length:  Number of bytes to read (1-4096, default 16)
+    """
+    return "\n".join(safe_get("read_bytes", {"address": address, "length": length}))
+
+@mcp.tool()
+def read_word(address: str) -> str:
+    """
+    Read a big-endian 16-bit word from the given address and resolve it as a
+    pointer.  Essential for M6800 where all pointers are 2-byte big-endian.
+    Returns:
+      address=<addr>
+      label=<label at addr, if any>
+      word=0xNNNN (decimal)
+      target_label=<label at target address, if any>
+
+    Args:
+        address: Ghidra address string, e.g. "UNIPAK_ROM2::6190"
+    """
+    return "\n".join(safe_get("read_word", {"address": address}))
+
+@mcp.tool()
+def get_label_at(address: str) -> str:
+    """
+    Get the symbol/label name(s) defined at a specific address.
+    Returns:
+      primary=<primary symbol name>
+      space=<address space name>
+      all=<symbol name>   (one line per symbol)
+
+    Args:
+        address: Ghidra address string, e.g. "UNIPAK_ROM2::618f"
+    """
+    return "\n".join(safe_get("get_label_at", {"address": address}))
+
+@mcp.tool()
+def list_labels_in_range(start: str, end: str) -> list:
+    """
+    List all symbols/labels within an address range (inclusive).
+    Returns tab-separated address and name, one per line.
+    Useful for surveying a data table without reading raw bytes.
+
+    Args:
+        start: Start address (inclusive), e.g. "UNIPAK_ROM2::618f"
+        end:   End address   (inclusive), e.g. "UNIPAK_ROM2::633f"
+    """
+    return safe_get("list_labels_in_range", {"start": start, "end": end})
+
+@mcp.tool()
+def get_data_at(address: str) -> str:
+    """
+    Return Ghidra's typed data at a specific address: type, size, value, label.
+    Returns:
+      address=<addr>
+      label=<label>
+      type=<data type name>
+      size=<bytes>
+      value=<value representation>
+
+    Args:
+        address: Ghidra address string, e.g. "UNIPAK_ROM2::618f"
+    """
+    return "\n".join(safe_get("get_data_at", {"address": address}))
+
+@mcp.tool()
+def list_data_in_range(start: str, end: str, offset: int = 0, limit: int = 100) -> list:
+    """
+    List all defined data items within an address range (inclusive).
+    Returns tab-separated columns: address, label, type, value — one per line.
+    A focused alternative to list_data_items when you know the address range.
+
+    Args:
+        start:  Start address (inclusive)
+        end:    End address   (inclusive)
+        offset: Pagination offset (default 0)
+        limit:  Max items to return (default 100)
+    """
+    return safe_get("list_data_in_range", {"start": start, "end": end,
+                                           "offset": offset, "limit": limit})
+
+# ---------------------------------------------------------------------------
+# Disassembly tools
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def disassemble_range(start: str, end: str) -> list:
+    """
+    Disassemble a raw address range regardless of whether it contains a
+    defined function.  Essential for M6800 code that Ghidra hasn't wrapped
+    in a function, such as jump tables, trampolines, or inline data.
+    Returns one instruction per line:
+      <address>  <mnemonic operands>  ; comment
+
+    Args:
+        start: Start address, e.g. "UNIPAK_ROM2::618f"
+        end:   End address,   e.g. "UNIPAK_ROM2::633b"
+    """
+    return safe_get("disassemble_range", {"start": start, "end": end})
+
+# ---------------------------------------------------------------------------
+# Pointer resolution
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def resolve_pointer(address: str) -> str:
+    """
+    Read the big-endian 16-bit pointer stored at an address and resolve it
+    to a label.  One call replaces read_word + get_label_at when walking
+    M6800 pointer tables.
+    Returns:
+      ptr_address=<addr>
+      raw_bytes=XX XX
+      target=0xNNNN
+      target_address=<resolved address>
+      target_label=<label at target, if any>
+
+    Args:
+        address: Address of the pointer field, e.g. "UNIPAK_ROM2::6190"
+    """
+    return "\n".join(safe_get("resolve_pointer", {"address": address}))
+
+# ---------------------------------------------------------------------------
+# Comment tools
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def get_comment_at(address: str) -> str:
+    """
+    Read all comment types at a given address.
+    Returns:
+      address=<addr>
+      eol=<end-of-line comment>
+      pre=<pre comment>
+      plate=<plate comment>
+      post=<post comment>
+      repeatable=<repeatable comment>
+    Empty string for any comment type that is not set.
+
+    Args:
+        address: Ghidra address string
+    """
+    return "\n".join(safe_get("get_comment_at", {"address": address}))
+
+@mcp.tool()
+def set_plate_comment(address: str, comment: str) -> str:
+    """
+    Set a plate comment at the given address.  Plate comments appear as a
+    prominent banner block above the instruction in Ghidra's listing view,
+    making them the right choice for documenting routine entry points.
+
+    Args:
+        address: Address of the routine entry point, e.g. "UNIPAK_ROM2::60b7"
+        comment: Documentation text — may span multiple lines
+    """
+    return safe_post("set_plate_comment", {"address": address, "comment": comment})
+
+# ---------------------------------------------------------------------------
+# Search and entry points
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def search_bytes(hex: str, start: str = None, end: str = None, limit: int = 20) -> list:
+    """
+    Search for a byte pattern across program memory, with optional address
+    range scoping.  hex may include spaces, e.g. "A1 6C 20" or "A16C20".
+    Returns up to limit matches (default 20, max 200), one per line:
+      <address>  <hex bytes>  [label if any]
+
+    Args:
+        hex:   Hex byte pattern to search for
+        start: Optional start address to restrict search
+        end:   Optional end address to restrict search
+        limit: Maximum matches to return (default 20)
+    """
+    params = {"hex": hex, "limit": limit}
+    if start:
+        params["start"] = start
+    if end:
+        params["end"] = end
+    return safe_get("search_bytes", params)
+
+@mcp.tool()
+def get_entry_points() -> list:
+    """
+    List all entry points and interrupt vectors defined in the program.
+    On M6800 firmware this surfaces the reset/IRQ/NMI/SWI vectors immediately.
+    Returns tab-separated address, name, and type — one per line.
+    """
+    return safe_get("get_entry_points")
+
+
 def main():
     parser = argparse.ArgumentParser(description="MCP server for Ghidra")
     parser.add_argument("--ghidra-server", type=str, default=DEFAULT_GHIDRA_SERVER,
@@ -298,12 +502,12 @@ def main():
     parser.add_argument("--transport", type=str, default="stdio", choices=["stdio", "sse"],
                         help="Transport protocol for MCP, default: stdio")
     args = parser.parse_args()
-    
+
     # Use the global variable to ensure it's properly updated
     global ghidra_server_url
     if args.ghidra_server:
         ghidra_server_url = args.ghidra_server
-    
+
     if args.transport == "sse":
         try:
             # Set up logging
@@ -332,7 +536,6 @@ def main():
             logger.info("Server stopped by user")
     else:
         mcp.run()
-        
+
 if __name__ == "__main__":
     main()
-
